@@ -1,30 +1,28 @@
 import express from 'express';
-import { pool } from '../server.js';
 import { randomUUID } from 'crypto';
-import { requireSignedAddress, authPayload } from '../utils/auth.js';
+import { requireSignedAddress } from '../utils/auth.js';
 import {
   parseScore,
   parseDuration,
   computeWinner,
   deriveCoinsReward,
-} from '../utils/matchRules.js';
-import { ensureUser } from '../utils/userId.js';
-import { getShipName } from '../utils/shipRarity.js';
-import {
   NO_ROOM_DUPLICATE_SQL,
   ROOM_DUPLICATE_SQL,
   noRoomDuplicateParams,
   roomDuplicateParams,
   validateMode,
+  validateMatchSession,
 } from '../utils/matchRules.js';
-
-const router = express.Router();
+import { ensureUser } from '../utils/userId.js';
+import { getShipName } from '../utils/shipRarity.js';
 
 // Saving a match requires proving control of the participant address, so a
 // modified client cannot post scores for someone else.
 const requireBodyAddressSignature = requireSignedAddress(
-  (req) => req.body?.address,
-  authPayload
+  (req) => req.body?.address
+);
+const requireP1AddressSignature = requireSignedAddress(
+  (req) => req.body?.p1Address
 );
 // UUID v4-style identifier used to deduplicate a match by the client's own id.
 const MATCH_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -36,95 +34,156 @@ const parseLimit = (raw, defaultValue, max) => {
   if (!/^[1-9]\d*$/.test(str)) return null;
   return Math.min(Number(str), max);
 };
-// A score of 0 is legitimate, so a truthiness check is not enough: validate
-// the type, finiteness and sign explicitly.
-const isValidScore = (value) =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-// Submit match result
-router.post('/submit', async (req, res) => {
-  try {
-    const { 
-      mode, 
-      p1Address, 
-      p2Address, 
-      p1ShipTokenId, 
-      p2ShipTokenId,
-      p1Score, 
-      p2Score, 
-      durationMs 
-    } = req.body;
+const defaultGetPool = async () => {
+  const mod = await import('../server.js');
+  return mod.pool;
+};
 
-    const hasP2Score = p2Score !== undefined && p2Score !== null;
+export function createMatchesRouter(getPool = defaultGetPool) {
+  const router = express.Router();
 
-    if (!p1Address || !mode || !isValidScore(p1Score)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing or invalid required fields: p1Address, mode and a non-negative numeric p1Score are required'
+  // Submit match result
+  router.post('/submit', requireP1AddressSignature, async (req, res) => {
+    try {
+      const db = await getPool();
+      const {
+        roomCode,
+        mode,
+        p1Address,
+        p2Address,
+        p1ShipTokenId,
+        p2ShipTokenId,
+        p1Score,
+        p2Score,
+        durationMs,
+      } = req.body;
+
+      const modeCheck = validateMode(mode);
+      if (!modeCheck.ok) {
+        return res.status(modeCheck.status).json(modeCheck.body);
+      }
+      const normalizedMode = modeCheck.mode;
+
+      const validatedP1Score = parseScore(p1Score);
+      const hasP2Score = p2Score !== undefined && p2Score !== null;
+      const validatedP2Score = hasP2Score ? parseScore(p2Score) : null;
+      const validatedDuration = parseDuration(durationMs);
+
+      if (!p1Address || validatedP1Score === null) {
+        return res.status(400).json({
+          success: false,
+          message:
+            'Missing or invalid required fields: p1Address, mode and a non-negative integer p1Score are required',
+        });
+      }
+
+      if (hasP2Score && validatedP2Score === null) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid p2Score: must be a non-negative finite integer',
+        });
+      }
+
+      if (validatedDuration === null) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid durationMs',
+        });
+      }
+
+      if (!db) {
+        return res.status(503).json({ success: false, message: 'Database not available' });
+      }
+
+      const normalizedRoomCode = roomCode ? String(roomCode).trim() : '';
+      let room = null;
+      if (normalizedRoomCode && normalizedRoomCode.toLowerCase() !== 'solo') {
+        const roomResult = await db.query(
+          'SELECT host_address, guest_address FROM rooms WHERE room_code = $1',
+          [normalizedRoomCode]
+        );
+        room = roomResult.rows[0] || null;
+      }
+
+      const sessionCheck = validateMatchSession({
+        mode: normalizedMode,
+        roomCode,
+        address: p1Address,
+        room,
       });
-    }
+      if (!sessionCheck.ok) {
+        return res.status(sessionCheck.status).json({
+          success: false,
+          message: sessionCheck.message,
+        });
+      }
 
-    if (hasP2Score && !isValidScore(p2Score)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid p2Score: must be a non-negative finite number'
+      const matchId = randomUUID();
+      const winner = computeWinner({
+        p1Address,
+        p2Address: p2Address || null,
+        p1Score: validatedP1Score,
+        p2Score: validatedP2Score,
       });
-    }
+      const coinsEarned = deriveCoinsReward(validatedP1Score);
 
-    const matchId = randomUUID();
+      // Insert match
+      const matchResult = await db.query(
+        `INSERT INTO matches (
+          match_id, mode, p1_address, p2_address,
+          p1_ship_token_id, p2_ship_token_id,
+          p1_score, p2_score, duration_ms, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        RETURNING *`,
+        [
+          matchId,
+          normalizedMode,
+          p1Address,
+          p2Address || null,
+          p1ShipTokenId || null,
+          p2ShipTokenId || null,
+          validatedP1Score,
+          validatedP2Score,
+          validatedDuration,
+        ]
+      );
 
-    // Insert match
-    const matchResult = await pool.query(
-      `INSERT INTO matches (
-        match_id, mode, p1_address, p2_address, 
-        p1_ship_token_id, p2_ship_token_id,
-        p1_score, p2_score, duration_ms, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
-      RETURNING *`,
-      [
-        matchId, mode, p1Address, p2Address || null,
-        p1ShipTokenId || null, p2ShipTokenId || null,
-        p1Score, p2Score || null, durationMs || 0
-        p1Score, hasP2Score ? p2Score : null, durationMs || 0, seed || 0, checksum || ''
-      ]
-    );
-
-    // Update leaderboard for player 1
-    await pool.query(
-      `INSERT INTO leaderboard (address, best_score, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (address) 
-       DO UPDATE SET 
-         best_score = GREATEST(leaderboard.best_score, $2),
-         updated_at = NOW()`,
-      [p1Address, p1Score]
-    );
-
-    // Update leaderboard for player 2 if exists
-    if (p2Address && hasP2Score) {
-      await pool.query(
+      // Update leaderboard for player 1
+      await db.query(
         `INSERT INTO leaderboard (address, best_score, updated_at)
          VALUES ($1, $2, NOW())
-         ON CONFLICT (address) 
-         DO UPDATE SET 
+         ON CONFLICT (address)
+         DO UPDATE SET
            best_score = GREATEST(leaderboard.best_score, $2),
            updated_at = NOW()`,
-        [p2Address, p2Score]
+        [p1Address, validatedP1Score]
       );
+
+      // Update leaderboard for player 2 if exists
+      if (p2Address && validatedP2Score !== null) {
+        await db.query(
+          `INSERT INTO leaderboard (address, best_score, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (address)
+           DO UPDATE SET
+             best_score = GREATEST(leaderboard.best_score, $2),
+             updated_at = NOW()`,
+          [p2Address, validatedP2Score]
+        );
+      }
+
+      res.json({
+        success: true,
+        match: { ...matchResult.rows[0], winner },
+        winner,
+        coinsEarned,
+      });
+    } catch (error) {
+      console.error('Error submitting match:', error);
+      res.status(500).json({ success: false, message: error.message });
     }
-
-    const winner = !hasP2Score || p1Score > p2Score
-      ? p1Address
-      : p2Score > p1Score
-        ? p2Address
-        : 'draw';
-
-    res.json({ success: true, match: { ...matchResult.rows[0], winner } });
-  } catch (error) {
-    console.error('Error submitting match:', error);
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
+  });
 
 // Get leaderboard
 router.get('/leaderboard', async (req, res) => {
@@ -137,7 +196,7 @@ router.get('/leaderboard', async (req, res) => {
       });
     }
 
-    const result = await pool.query(
+    const result = await (await getPool()).query(
       `SELECT 
         l.address,
         u.username,
@@ -174,7 +233,7 @@ router.get('/history/:address', async (req, res) => {
     // Include ship name and rarity for history display
     // PERBAIKAN: Urutkan berdasarkan created_at DESC (terbaru di atas)
     // Gunakan subquery untuk mendapatkan distinct matches yang sudah diurutkan
-    const result = await pool.query(
+    const result = await (await getPool()).query(
       `SELECT 
         m.match_id,
         COALESCE(m.room_code, 'N/A') as room_code,
@@ -281,16 +340,17 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
   console.log('📥 Received match save request:', req.body);
   
   try {
-    const { 
+    const db = await getPool();
+    const {
       roomCode,
-      mode, 
-      address, 
+      mode,
+      address,
       shipRarity,
       shipName,
       score,
       duration = 0,
       matchId: clientMatchId,
-      gameId: clientGameId
+      gameId: clientGameId,
     } = req.body;
 
     // A client-supplied identifier uniquely names a match, so a genuine retry can
@@ -300,21 +360,6 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
     const hasSuppliedMatchId =
       typeof suppliedMatchId === 'string' && MATCH_ID_PATTERN.test(suppliedMatchId);
 
-    // Normalize mode value (trim, lowercase, validate)
-    const normalizedMode = mode ? mode.toString().trim().toLowerCase() : 'solo';
-    
-    // Validate mode against database constraint
-    const validModes = ['solo', 'versus', 'multiplayer'];
-    if (!validModes.includes(normalizedMode)) {
-      console.error('❌ Invalid mode value:', mode, '-> normalized:', normalizedMode);
-      console.error('   Valid modes:', validModes);
-      return res.status(400).json({ 
-        success: false, 
-        message: `Invalid mode: ${mode}. Must be one of: ${validModes.join(', ')}`,
-        received: mode,
-        normalized: normalizedMode,
-        validModes
-      });
     // Normalize and validate mode against the database CHECK constraint.
     const modeCheck = validateMode(mode);
     if (!modeCheck.ok) {
@@ -325,13 +370,13 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
 
     if (!address) {
       console.error('❌ Missing required fields:', { address: !!address });
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Missing required field: address'
+      return res.status(400).json({
+        success: false,
+        message: 'Missing required field: address',
       });
     }
 
-    // Validate the score/!duration server-side. parseScore rejects NaN,
+    // Validate the score/duration server-side. parseScore rejects NaN,
     // floats, negatives and absurd values; the posted `coins` is ignored.
     const validatedScore = parseScore(score);
     if (validatedScore === null) {
@@ -344,26 +389,34 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid duration' });
     }
 
-    console.log('💾 Saving match:', { roomCode, mode: normalizedMode, address, score: validatedScore, shipRarity, shipName, duration: validatedDuration });
+    console.log('💾 Saving match:', {
+      roomCode,
+      mode: normalizedMode,
+      address,
+      score: validatedScore,
+      shipRarity,
+      shipName,
+      duration: validatedDuration,
+    });
 
     // Check database connection
-    if (!pool) {
+    if (!db) {
       console.error('❌ Database pool not available');
-      return res.status(503).json({ 
-        success: false, 
-        message: 'Database not available' 
+      return res.status(503).json({
+        success: false,
+        message: 'Database not available',
       });
     }
 
     // Test database connection
     try {
-      await pool.query('SELECT 1');
+      await db.query('SELECT 1');
       console.log('✅ Database connection OK');
     } catch (connError) {
       console.error('❌ Database connection test failed:', connError.message);
-      return res.status(503).json({ 
-        success: false, 
-        message: 'Database connection failed: ' + connError.message 
+      return res.status(503).json({
+        success: false,
+        message: 'Database connection failed: ' + connError.message,
       });
     }
 
@@ -371,21 +424,34 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
     // address must be a recorded participant of that room; for solo the
     // authenticated signed proof above is the session.
     const normalizedRoomCode = roomCode ? String(roomCode).trim() : '';
-    const isRoomMatch = normalizedRoomCode !== '' && normalizedRoomCode.toLowerCase() !== 'solo';
+    const isRoomMatch =
+      normalizedRoomCode !== '' && normalizedRoomCode.toLowerCase() !== 'solo';
+    let room = null;
     if (isRoomMatch) {
-      const roomResult = await pool.query(
+      const roomResult = await db.query(
         'SELECT host_address, guest_address FROM rooms WHERE room_code = $1',
         [normalizedRoomCode]
       );
-      if (roomResult.rows.length === 0) {
-        console.error('❌ No room session for room code:', normalizedRoomCode);
-        return res.status(403).json({ success: false, message: 'No server-side session found for this room' });
-      }
-      const room = roomResult.rows[0];
-      if (room.host_address !== address && room.guest_address !== address) {
-        console.error('❌ Address is not a participant of the room:', { address, room: normalizedRoomCode });
-        return res.status(403).json({ success: false, message: 'Address is not a participant of this room' });
-      }
+      room = roomResult.rows[0] || null;
+    }
+
+    const sessionCheck = validateMatchSession({
+      mode: normalizedMode,
+      roomCode,
+      address,
+      room,
+    });
+    if (!sessionCheck.ok) {
+      console.error('❌ Match session check failed:', {
+        address,
+        mode: normalizedMode,
+        room: normalizedRoomCode,
+        reason: sessionCheck.message,
+      });
+      return res.status(sessionCheck.status).json({
+        success: false,
+        message: sessionCheck.message,
+      });
     }
 
     // The server computes the winner and the coin reward from the validated
@@ -394,27 +460,24 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
       p1Address: address,
       p2Address: null,
       p1Score: validatedScore,
-      p2Score: null
+      p2Score: null,
     });
     const coinsEarned = deriveCoinsReward(validatedScore);
 
     try {
       console.log('🔄 Step 1: Ensuring user exists...');
-      // Ensure user exists first
       try {
-        await ensureUser(pool, address);
+        await ensureUser(db, address);
         console.log('✅ User exists or created');
       } catch (userError) {
         console.error('❌ Error ensuring user exists:', userError.message);
-        console.error('Error code:', userError.code);
-        console.error('Error detail:', userError.detail);
         throw userError;
       }
 
       console.log('🔄 Step 2: Checking for duplicate match...');
 
       if (hasSuppliedMatchId) {
-        const existingById = await pool.query(
+        const existingById = await db.query(
           'SELECT * FROM matches WHERE match_id = $1',
           [suppliedMatchId]
         );
@@ -423,107 +486,81 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
           return res.json({ success: true, match: existingById.rows[0], duplicate: true });
         }
       }
-      // Check for duplicate match (same room_code, address, score within last 10 seconds)
-      // This prevents duplicate saves from frontend retries or multiple calls
-      // Increase time window to 10 seconds to catch all duplicates
-      if (normalizedRoomCode) {
-      if (!hasSuppliedMatchId && roomCode) {
-        const duplicateCheck = await pool.query(
-          `SELECT match_id FROM matches 
-           WHERE room_code = $1 
-           AND p1_address = $2 
-           AND p1_score = $3 
-           AND created_at > NOW() - INTERVAL '10 seconds'
-           ORDER BY created_at DESC
-           LIMIT 1`,
-          [normalizedRoomCode, address, validatedScore]
+
+      if (!hasSuppliedMatchId && normalizedRoomCode) {
+        const duplicateCheck = await db.query(
           ROOM_DUPLICATE_SQL,
-          roomDuplicateParams(roomCode, address, score)
+          roomDuplicateParams(normalizedRoomCode, address, validatedScore)
         );
-        
+
         if (duplicateCheck.rows.length > 0) {
           console.log('⚠️ Duplicate match detected (with room_code), returning existing match:', duplicateCheck.rows[0].match_id);
-          const existingMatch = await pool.query(
+          const existingMatch = await db.query(
             'SELECT * FROM matches WHERE match_id = $1',
             [duplicateCheck.rows[0].match_id]
           );
-          console.log('✅ Returning existing match (duplicate prevented)');
           return res.json({ success: true, match: existingMatch.rows[0], duplicate: true });
         }
       }
-      
-      // Also check for duplicate without room_code (fallback for games without room)
-      // Same address and score within last 10 seconds (only if no room_code provided)
-      if (!normalizedRoomCode) {
-      if (!hasSuppliedMatchId && !roomCode) {
-        const duplicateCheckNoRoom = await pool.query(
-          `SELECT match_id FROM matches 
-           WHERE p1_address = $1 
-           AND p1_score = $2 
-           AND created_at > NOW() - INTERVAL '10 seconds'
-           AND (room_code IS NULL OR room_code = '')
-           ORDER BY created_at DESC
-           LIMIT 1`,
-          [address, validatedScore]
+
+      if (!hasSuppliedMatchId && !normalizedRoomCode) {
+        const duplicateCheckNoRoom = await db.query(
           NO_ROOM_DUPLICATE_SQL,
-          noRoomDuplicateParams(address, score)
+          noRoomDuplicateParams(address, validatedScore)
         );
-        
+
         if (duplicateCheckNoRoom.rows.length > 0) {
           console.log('⚠️ Duplicate match detected (no room_code), returning existing match:', duplicateCheckNoRoom.rows[0].match_id);
-          const existingMatch = await pool.query(
+          const existingMatch = await db.query(
             'SELECT * FROM matches WHERE match_id = $1',
             [duplicateCheckNoRoom.rows[0].match_id]
           );
-          console.log('✅ Returning existing match (duplicate prevented)');
           return res.json({ success: true, match: existingMatch.rows[0], duplicate: true });
         }
       }
 
       console.log('🔄 Step 3: Inserting match...');
-      const matchId = randomUUID();
       const matchId = hasSuppliedMatchId ? suppliedMatchId : randomUUID();
-      // Generate seed for match (required field)
       const seed = Math.floor(Math.random() * 1000000);
-      // Generate checksum for match (required field) - empty string for now
       const checksum = '';
 
-      // Insert match (simplified for solo play)
-      // Store ship name and rarity for history display
       let matchResult;
       try {
-        matchResult = await pool.query(
+        matchResult = await db.query(
           `INSERT INTO matches (
-            match_id, mode, p1_address, p1_score, duration_ms, room_code, 
+            match_id, mode, p1_address, p1_score, duration_ms, room_code,
             p1_ship_name, p1_ship_rarity, winner_address, coins_awarded,
             seed, checksum, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
           RETURNING *`,
-          [matchId, normalizedMode, address, validatedScore, validatedDuration, normalizedRoomCode || null, 
-           shipName || 'Classic Fighter', shipRarity || 'Classic', winnerAddress, coinsEarned, seed, checksum]
-            p1_ship_name, p1_ship_rarity, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-          RETURNING *`,
-          [matchId, normalizedMode, address, score, duration, roomCode || null, 
-           shipName || 'Classic Fighter', shipRarity || 'Classic']
+          [
+            matchId,
+            normalizedMode,
+            address,
+            validatedScore,
+            validatedDuration,
+            normalizedRoomCode || null,
+            shipName || 'Classic Fighter',
+            shipRarity || 'Classic',
+            winnerAddress,
+            coinsEarned,
+            seed,
+            checksum,
+          ]
         );
         console.log('✅ Match saved:', matchResult.rows[0].match_id);
       } catch (matchError) {
         console.error('❌ Error inserting match:', matchError.message);
-        console.error('Error code:', matchError.code);
-        console.error('Error detail:', matchError.detail);
-        console.error('Error constraint:', matchError.constraint);
         throw matchError;
       }
 
       console.log('🔄 Step 4: Updating leaderboard...');
-      // Update leaderboard
       try {
-        await pool.query(
+        await db.query(
           `INSERT INTO leaderboard (address, best_score, updated_at)
            VALUES ($1, $2, NOW())
-           ON CONFLICT (address) 
-           DO UPDATE SET 
+           ON CONFLICT (address)
+           DO UPDATE SET
              best_score = GREATEST(leaderboard.best_score, $2),
              updated_at = NOW()`,
           [address, validatedScore]
@@ -531,9 +568,6 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
         console.log('✅ Leaderboard updated');
       } catch (leaderboardError) {
         console.error('❌ Error updating leaderboard:', leaderboardError.message);
-        console.error('Error code:', leaderboardError.code);
-        console.error('Error detail:', leaderboardError.detail);
-        // Don't throw - match is already saved, leaderboard update is secondary
         console.warn('⚠️ Match saved but leaderboard update failed (non-critical)');
       }
 
@@ -542,8 +576,8 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
       // validated score - never from the posted body.
       if (coinsEarned > 0) {
         try {
-          await pool.query(
-            `UPDATE users 
+          await db.query(
+            `UPDATE users
              SET points = points + $1,
                  updated_at = NOW()
              WHERE address = $2`,
@@ -552,7 +586,6 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
           console.log(`✅ Credited ${coinsEarned} points (server-derived) to ${address.slice(0, 8)}...`);
         } catch (pointsError) {
           console.error('❌ Error crediting match reward:', pointsError.message);
-          // Match is saved; reward failure is non-critical and logged.
         }
       }
 
@@ -561,98 +594,80 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
         success: true,
         match: matchResult.rows[0],
         winnerAddress,
-        coinsEarned
+        coinsEarned,
       });
     } catch (dbError) {
-      console.error('❌ Database error saving match:');
-      console.error('Error type:', dbError.constructor.name);
-      console.error('Error message:', dbError.message);
-      console.error('Error code:', dbError.code);
-      console.error('Error detail:', dbError.detail);
-      console.error('Error constraint:', dbError.constraint);
-      console.error('Error stack:', dbError.stack);
-      
-      // If table doesn't exist
+      console.error('❌ Database error saving match:', dbError.message);
+
       if (dbError.code === '42P01' || dbError.message.includes('does not exist')) {
-        console.error('❌ Matches table does not exist! Please run migration.');
-        return res.status(500).json({ 
-          success: false, 
+        return res.status(500).json({
+          success: false,
           message: 'Database table does not exist. Please run: npm run db:migrate',
-          error: dbError.code
+          error: dbError.code,
         });
       }
-      
-      // If foreign key constraint (user doesn't exist)
+
       if (dbError.code === '23503') {
-        console.error('❌ Foreign key constraint error:', dbError.message);
-        // Try to create user and retry
         try {
-          await ensureUser(pool, address);
-          
-          // Retry match insertion
-          const matchId = randomUUID();
+          await ensureUser(db, address);
+
           const matchId = hasSuppliedMatchId ? suppliedMatchId : randomUUID();
           const seed = Math.floor(Math.random() * 1000000);
           const checksum = '';
-          const matchResult = await pool.query(
+          const matchResult = await db.query(
             `INSERT INTO matches (
               match_id, mode, p1_address, p1_score, duration_ms, room_code,
               winner_address, coins_awarded, seed, checksum, created_at
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
             RETURNING *`,
-            [matchId, normalizedMode, address, validatedScore, validatedDuration, normalizedRoomCode || null,
-             winnerAddress, coinsEarned, seed, checksum]
-              match_id, mode, p1_address, p1_score, duration_ms, room_code, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-            RETURNING *`,
-            [matchId, normalizedMode, address, score, duration, roomCode || null]
+            [
+              matchId,
+              normalizedMode,
+              address,
+              validatedScore,
+              validatedDuration,
+              normalizedRoomCode || null,
+              winnerAddress,
+              coinsEarned,
+              seed,
+              checksum,
+            ]
           );
-          
-          // Update leaderboard
-          await pool.query(
+
+          await db.query(
             `INSERT INTO leaderboard (address, best_score, updated_at)
              VALUES ($1, $2, NOW())
-             ON CONFLICT (address) 
-             DO UPDATE SET 
+             ON CONFLICT (address)
+             DO UPDATE SET
                best_score = GREATEST(leaderboard.best_score, $2),
                updated_at = NOW()`,
             [address, validatedScore]
           );
 
-          // Credit the server-derived reward on the retry path too.
           if (coinsEarned > 0) {
-            await pool.query(
+            await db.query(
               `UPDATE users SET points = points + $1, updated_at = NOW() WHERE address = $2`,
               [coinsEarned, address]
             );
           }
-          
+
           return res.json({
             success: true,
             match: matchResult.rows[0],
             winnerAddress,
-            coinsEarned
+            coinsEarned,
           });
         } catch (retryError) {
           console.error('❌ Retry failed:', retryError.message);
-          // Fall through to return error
         }
       }
-      
-      // Log detailed error for debugging
-      console.error('❌ Database error details:', {
-        code: dbError.code,
-        message: dbError.message,
-        detail: dbError.detail,
-        constraint: dbError.constraint
-      });
-      
-      res.status(500).json({ 
-        success: false, 
+
+      res.status(500).json({
+        success: false,
         message: dbError.message || 'Failed to save match',
         error: dbError.code,
         detail: dbError.detail,
-        constraint: dbError.constraint
+        constraint: dbError.constraint,
       });
     }
   } catch (error) {
@@ -667,4 +682,7 @@ router.post('/save', requireBodyAddressSignature, async (req, res) => {
   }
 });
 
-export default router;
+  return router;
+}
+
+export default createMatchesRouter();

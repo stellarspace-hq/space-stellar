@@ -108,3 +108,40 @@ export function roomDuplicateParams(roomCode, address, score) {
 export function noRoomDuplicateParams(address, score) {
   return [address, score];
 }
+
+// Validate that a match save/submit has a matching server-side session.
+// Multiplayer/versus modes always require an active room where `address` is a
+// recorded participant; solo mode relies on the signed address proof unless a
+// roomCode is explicitly supplied.
+export function validateMatchSession({ mode, roomCode, address, room }) {
+  const normalizedRoomCode = roomCode ? String(roomCode).trim() : '';
+  const isRoomMatch =
+    normalizedRoomCode !== '' && normalizedRoomCode.toLowerCase() !== 'solo';
+
+  if (mode !== 'solo' && !isRoomMatch) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'No server-side session found for this room',
+    };
+  }
+
+  if (isRoomMatch) {
+    if (!room) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'No server-side session found for this room',
+      };
+    }
+    if (room.host_address !== address && room.guest_address !== address) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Address is not a participant of this room',
+      };
+    }
+  }
+
+  return { ok: true, isRoomMatch, normalizedRoomCode };
+}
