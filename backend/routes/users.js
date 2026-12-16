@@ -1,27 +1,16 @@
 import express from 'express';
-import { pool } from '../server.js';
-import { randomUUID } from 'crypto';
 import { generateUserId, resolveNextUserId } from '../utils/userIds.js';
-import { requireSignedAddress, authPayload } from '../utils/auth.js';
+import { requireSignedAddress } from '../utils/auth.js';
 
-const router = express.Router();
-
-// Get next sequential user ID from database
-// ID starts from 243681 and auto-increments
-const getNextUserId = async () => {
-  try {
-    return await resolveNextUserId(pool);
-  } catch (error) {
-    console.warn('Could not resolve next user ID, using fallback:', error.message);
-    return 243681;
-  }
+const defaultGetPool = async () => {
+  const mod = await import('../server.js');
+  return mod.pool;
 };
 
 // A profile write must prove control of the address in the path, so a visitor
 // cannot edit another player's public profile.
 const requireProfileAddressSignature = requireSignedAddress(
-  (req) => req.params.address,
-  authPayload
+  (req) => req.params.address
 );
 
 const FIELD_LIMITS = {
@@ -34,7 +23,7 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Validate and normalise the mutable profile fields. Returns { error } when a
 // supplied value is invalid.
-const validateProfileFields = ({ username, email, bio, avatarUrl }) => {
+export const validateProfileFields = ({ username, email, bio, avatarUrl }) => {
   if (username !== undefined && username !== null) {
     if (typeof username !== 'string' || username.trim().length === 0) {
       return { error: 'Username must be a non-empty string' };
@@ -67,50 +56,53 @@ const validateProfileFields = ({ username, email, bio, avatarUrl }) => {
   return { error: null };
 };
 
-import { getNextUserId, formatUserId } from '../utils/userId.js';
+export function createUsersRouter(getPool = defaultGetPool) {
+  const router = express.Router();
 
-const router = express.Router();
-
-// Get or create user profile
-router.get('/profile/:address', async (req, res) => {
-  try {
-    // Mock response if database not available
-    if (!pool) {
-      return res.json({
-        success: true,
-        user: {
-          address: req.params.address,
-          userId: formatUserId(Math.floor(Math.random() * 1000000000)),
-          username: '',
-          stats: { totalMatches: 0, wins: 0, bestScore: 0, shipsOwned: 0 }
-        }
-      });
+  const getNextUserId = async (db) => {
+    try {
+      return await resolveNextUserId(db);
+    } catch (error) {
+      console.warn('Could not resolve next user ID, using fallback:', error.message);
+      return 243681;
     }
-    
-    const { address } = req.params;
+  };
 
-    // Check if user exists
-    const userResult = await pool.query(
-      'SELECT * FROM users WHERE address = $1',
-      [address]
-    );
+  // Get or create user profile
+  router.get('/profile/:address', async (req, res) => {
+    try {
+      const db = await getPool();
+      // Mock response if database not available
+      if (!db) {
+        return res.json({
+          success: true,
+          user: {
+            address: req.params.address,
+            userId: generateUserId(Math.floor(Math.random() * 1000000000)),
+            username: '',
+            stats: { totalMatches: 0, wins: 0, bestScore: 0, shipsOwned: 0 },
+          },
+        });
+      }
 
-    let user;
-    if (userResult.rows.length === 0) {
-      // Create new user with the shared sequential numeric ID
-      const nextId = await getNextUserId(pool);
-      
-      // Insert user dengan id yang sudah di-generate
-      // id column memiliki default dari sequence, tapi kita specify explicit untuk konsistensi
-      // Welcome bonus: 2000 points untuk user baru
-      const insertResult = await pool.query(
-        `INSERT INTO users (id, address, user_id, points, created_at) 
-         VALUES ($1, $2, $3, 2000, NOW()) 
-         RETURNING *`,
-        [nextId, address, generateUserId(nextId)]
-        [nextId, address, formatUserId(nextId)]
+      const { address } = req.params;
+
+      // Check if user exists
+      const userResult = await db.query(
+        'SELECT * FROM users WHERE address = $1',
+        [address]
       );
-      user = insertResult.rows[0];
+
+      let user;
+      if (userResult.rows.length === 0) {
+        const nextId = await getNextUserId(db);
+        const insertResult = await db.query(
+          `INSERT INTO users (id, address, user_id, points, created_at) 
+           VALUES ($1, $2, $3, 2000, NOW()) 
+           RETURNING *`,
+          [nextId, address, generateUserId(nextId)]
+        );
+        user = insertResult.rows[0];
       
       console.log(`✅ New user created with ID: ${user.id} (address: ${address.slice(0, 8)}...)`);
       console.log(`   Welcome bonus: 2000 points granted!`);
@@ -119,7 +111,7 @@ router.get('/profile/:address', async (req, res) => {
     }
 
     // Get user stats
-    const statsResult = await pool.query(
+    const statsResult = await db.query(
       `SELECT 
         COUNT(DISTINCT m.match_id) as total_matches,
         COUNT(DISTINCT CASE
@@ -178,6 +170,7 @@ router.get('/profile/:address', async (req, res) => {
 // (readonly setelah dibuat).
 router.put('/profile/:address', requireProfileAddressSignature, async (req, res) => {
   try {
+    const db = await getPool();
     const { address } = req.params;
     const { username, email, bio, avatarUrl } = req.body;
 
@@ -188,7 +181,7 @@ router.put('/profile/:address', requireProfileAddressSignature, async (req, res)
 
     // Only the whitelisted, mutable columns are ever updated. Immutable fields
     // (user_id, points, default_ship_token_id) present in the body are ignored.
-    const result = await pool.query(
+    const result = await db.query(
       `UPDATE users 
        SET username = COALESCE($1, username),
            email = COALESCE($2, email),
@@ -214,9 +207,10 @@ router.put('/profile/:address', requireProfileAddressSignature, async (req, res)
 // Update last login
 router.post('/profile/:address/last-login', async (req, res) => {
   try {
+    const db = await getPool();
     const { address } = req.params;
 
-    const result = await pool.query(
+    const result = await db.query(
       `UPDATE users 
        SET last_login = NOW()
        WHERE address = $1
@@ -235,4 +229,7 @@ router.post('/profile/:address/last-login', async (req, res) => {
   }
 });
 
-export default router;
+  return router;
+}
+
+export default createUsersRouter();
